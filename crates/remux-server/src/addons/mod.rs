@@ -3537,9 +3537,14 @@ impl AddonService {
             searches
                 .iter()
                 .map(|(r, search)| async move {
+                    // A user is waiting: a rate-limited addon fails fast
+                    // instead of stalling the search.
                     let answer = tokio::time::timeout(
                         addon_fetch_timeout,
-                        search.search(kind, query, limit, ctx),
+                        remux_sdks::interactive(
+                            addon_fetch_timeout,
+                            search.search(kind, query, limit, ctx),
+                        ),
                     );
                     let titles = async {
                         match language {
