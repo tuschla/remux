@@ -3555,7 +3555,7 @@ impl AddonService {
                     let results = match answer {
                         Ok(Ok(results)) => results.unwrap_or_default(),
                         Ok(Err(e)) => {
-                            warn!(addon = %r.row.name, error = %e, "search addon error");
+                            warn!(addon = %r.row.name, %kind, query, error = %format!("{e:#}"), "search addon error");
                             vec![]
                         }
                         Err(_) => {
