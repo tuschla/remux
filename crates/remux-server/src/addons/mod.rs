@@ -1685,6 +1685,119 @@ async fn with_grace<A, B: Default>(
     (a, b)
 }
 
+/// How long a search waits on TMDB's `/find` to link its results.
+const SEARCH_FIND_DEADLINE: Duration = Duration::from_millis(500);
+
+/// Gives imdb-only search results (Cinemeta's) the tmdb id TMDB's `/find`
+/// has for them, so the dedupe merges them with the tmdb-only copies (the
+/// TMDB addon's) of the same title, which can carry another title (TMDB's
+/// in the server's metadata language) or no year. A lookup that fails or
+/// misses `SEARCH_FIND_DEADLINE` leaves its result unmerged.
+async fn link_imdb_only_results(
+    kind: &db::MediaKind,
+    per_addon: &mut [Vec<db::Media>],
+    limit: usize,
+    tmdb_client: impl FnOnce() -> Option<sdks::RestClient<sdks::BearerAuth>>,
+) {
+    use futures::StreamExt;
+
+    let is_tv = match kind {
+        db::MediaKind::Movie => false,
+        db::MediaKind::Series => true,
+        _ => return,
+    };
+    let mut tmdb_only = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut wanted: Vec<String> = Vec::new();
+    let longest = per_addon
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0);
+    // Position by position across the addons, the order `interleaved_ranks`
+    // ranks them in. `/find` answers with the searched kind's tmdb id, which
+    // on a result of another kind names a different title.
+    for position in 0..longest {
+        for ids in per_addon
+            .iter()
+            .filter_map(|results| results.get(position))
+            .filter(|m| m.kind == *kind)
+            .map(|m| &m.external_ids)
+        {
+            match (ids.tmdb, &ids.imdb) {
+                (Some(_), None) => tmdb_only = true,
+                (None, Some(imdb)) if seen.insert(imdb) => {
+                    wanted.push(imdb.to_string())
+                }
+                _ => {}
+            }
+        }
+    }
+    // Each is a separate result, so ones ranked past the first `limit` can't
+    // make the returned list.
+    wanted.truncate(limit);
+    // Nothing to merge into.
+    if !tmdb_only || wanted.is_empty() {
+        return;
+    }
+    let Some(client) = tmdb_client() else {
+        return;
+    };
+    let (found, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    // Spawned, so lookups the deadline cuts off still finish and cache their
+    // answers for the next search.
+    tokio::spawn(async move {
+        let mut lookups = futures::stream::iter(wanted)
+            .map(|imdb| {
+                let client = &client;
+                async move {
+                    let tmdb = MediaResolveService::find_tmdb_id_by(
+                        imdb.clone(),
+                        "imdb_id",
+                        is_tv,
+                        client,
+                    )
+                    .await;
+                    (imdb, tmdb)
+                }
+            })
+            .buffer_unordered(8);
+        while let Some((imdb, tmdb)) = lookups
+            .next()
+            .await
+        {
+            if let Ok(Some(tmdb)) = tmdb {
+                let _ = found.send((imdb, tmdb));
+            }
+        }
+    });
+    let link = async {
+        while let Some((imdb, tmdb)) = answers
+            .recv()
+            .await
+        {
+            for m in per_addon
+                .iter_mut()
+                .flatten()
+                .filter(|m| m.kind == *kind)
+            {
+                if m.external_ids
+                    .tmdb
+                    .is_none()
+                    && m.external_ids
+                        .imdb
+                        .as_ref()
+                        .is_some_and(|i| i.as_str() == imdb)
+                {
+                    m.external_ids
+                        .tmdb = Some(tmdb);
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(SEARCH_FIND_DEADLINE, link).await;
+}
+
 #[derive(Clone)]
 pub struct AddonService {
     inner: Arc<ArcSwap<Vec<AddonRuntime>>>,
@@ -3568,7 +3681,7 @@ impl AddonService {
         )
         .await;
         let mut translated: HashMap<Uuid, String> = HashMap::new();
-        let per_addon: Vec<Vec<db::Media>> = per_addon
+        let mut per_addon: Vec<Vec<db::Media>> = per_addon
             .into_iter()
             .map(|(results, titles)| {
                 for (id, title) in titles {
@@ -3579,6 +3692,14 @@ impl AddonService {
                 results
             })
             .collect();
+        link_imdb_only_results(kind, &mut per_addon, limit, || {
+            crate::common::tmdb_client_from_config(
+                &config,
+                &ctx.config
+                    .tmdb_base_url,
+            )
+        })
+        .await;
         // Deduped here; the caller truncates, so duplicates don't eat into
         // the limit.
         (merge_remote_results(ctx, per_addon).await, translated)
@@ -7179,7 +7300,19 @@ mod tests {
         let service = AddonService {
             inner: Arc::new(ArcSwap::from_pointee(runtimes)),
         };
-        let (_, guard) = crate::integration_test::new_test_server()
+        // Searches link results through TMDB's `/find`; this TMDB knows no
+        // title, so the results stay as the addons gave them.
+        let tmdb = httpmock::MockServer::start();
+        let (_, guard) =
+            crate::integration_test::new_test_server_with_config(crate::Config {
+                database_url: Some("sqlite::memory:".into()),
+                torrent_http_port: None,
+                torrent_peer_port: None,
+                disable_dht: true,
+                disable_startup_tasks: true,
+                tmdb_base_url: tmdb.base_url(),
+                ..Default::default()
+            })
             .await
             .unwrap();
         search_titles(&service, &guard.0, "query", limit).await
@@ -7467,6 +7600,95 @@ mod tests {
         )
         .await;
         assert_eq!(titles, ["Inception (TMDB)"]);
+    }
+
+    /// A TMDB whose `/find` gives `imdb` Interstellar's tmdb id after
+    /// `delay`. TMDB answers are cached process-wide by URL, so each test
+    /// needs its own `imdb`.
+    fn tmdb_finding_interstellar(imdb: &str, delay: Duration) -> httpmock::MockServer {
+        let tmdb = httpmock::MockServer::start();
+        tmdb.mock(|when, then| {
+            when.path(format!("/find/{imdb}"))
+                .query_param("external_source", "imdb_id");
+            then.status(200)
+                .delay(delay)
+                .json_body(serde_json::json!({
+                    "movie_results": [{
+                        "id": 157336,
+                        "title": "Interstellar",
+                        "adult": false,
+                        "original_language": "en",
+                    }],
+                }));
+        });
+        tmdb
+    }
+
+    /// Links a movie search's Cinemeta copy (`imdb` alone) of Interstellar to
+    /// its TMDB copy (tmdb id alone) through `tmdb`'s `/find`: the tmdb id
+    /// the Cinemeta copy ends with, and how long linking took.
+    async fn link_cinemeta_copy(
+        tmdb: &httpmock::MockServer,
+        imdb: &str,
+    ) -> (Option<i64>, Duration) {
+        let tmdb_copy = db::Media {
+            id: Uuid::new_v4(),
+            title: "Interstellar (TMDB)".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                tmdb: Some(157336),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cinemeta_copy = search_hit("Interstellar (Cinemeta)", imdb);
+        let mut per_addon = [vec![tmdb_copy], vec![cinemeta_copy]];
+        // Not `tmdb_client_from_config`: its process-wide pace would queue
+        // these lookups behind every other test's TMDB calls.
+        let client = sdks::RestClient::new(&tmdb.base_url())
+            .unwrap()
+            .with_auth(sdks::BearerAuth {
+                token: "key".into(),
+            });
+        let kind = db::MediaKind::Movie;
+        let started = tokio::time::Instant::now();
+        link_imdb_only_results(&kind, &mut per_addon, 20, || Some(client)).await;
+        let linked = per_addon[1][0]
+            .external_ids
+            .tmdb;
+        (linked, started.elapsed())
+    }
+
+    /// The Cinemeta copy gets the TMDB copy's tmdb id from TMDB's `/find`, so
+    /// the dedupe lists the title once.
+    #[tokio::test]
+    async fn search_links_imdb_only_copy_through_tmdb_find() {
+        let tmdb = tmdb_finding_interstellar("tt0816692", Duration::ZERO);
+        let (linked, _) = link_cinemeta_copy(&tmdb, "tt0816692").await;
+        assert_eq!(linked, Some(157336));
+    }
+
+    /// A `/find` that doesn't answer holds the search up for no longer than
+    /// `SEARCH_FIND_DEADLINE`; the copy it would have linked stays apart.
+    #[tokio::test]
+    async fn search_does_not_wait_out_a_slow_tmdb_find() {
+        let tmdb = tmdb_finding_interstellar("tt0816693", Duration::from_secs(30));
+        let (linked, took) = link_cinemeta_copy(&tmdb, "tt0816693").await;
+        assert!(took < Duration::from_secs(10));
+        assert_eq!(linked, None);
+    }
+
+    /// A `/find` answer that misses `SEARCH_FIND_DEADLINE` still lands in the
+    /// cache, so the next search links the copy.
+    #[tokio::test]
+    async fn search_links_through_a_late_tmdb_find_next_time() {
+        let late = SEARCH_FIND_DEADLINE + Duration::from_millis(300);
+        let tmdb = tmdb_finding_interstellar("tt0816694", late);
+        let (linked, _) = link_cinemeta_copy(&tmdb, "tt0816694").await;
+        assert_eq!(linked, None);
+        tokio::time::sleep(late).await;
+        let (linked, _) = link_cinemeta_copy(&tmdb, "tt0816694").await;
+        assert_eq!(linked, Some(157336));
     }
 
     /// Stream addon that serves one fixed URL, or nothing, or an error (see
