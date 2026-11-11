@@ -67,6 +67,7 @@ async fn log_playback(
     let source = match StreamService::played_release(
         ctx,
         &p.session_id,
+        &p.device_id,
         p.media_id,
         p.media_source_id
             .as_deref(),
