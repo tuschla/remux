@@ -432,9 +432,9 @@ fn build_video_transcode(
     let segment_container = protocol
         .eq_ignore_ascii_case("hls")
         .then(|| {
-            let audio_index = q
-                .audio_stream_index
-                .or(source.default_audio_stream_index);
+            let audio_index = source
+                .default_audio_stream_index
+                .or(q.audio_stream_index);
             let source_audio = source
                 .media_streams
                 .iter()
@@ -504,9 +504,9 @@ fn build_video_transcode(
         .to_query_value()
         .map(|v| format!("&TranscodeReasons={v}"))
         .unwrap_or_default();
-    let audio_idx = q
-        .audio_stream_index
-        .or(source.default_audio_stream_index)
+    let audio_idx = source
+        .default_audio_stream_index
+        .or(q.audio_stream_index)
         .map(|i| format!("&AudioStreamIndex={i}"))
         .unwrap_or_default();
     let sub_idx = effective_sub_idx
@@ -1317,6 +1317,37 @@ mod tests {
             outcome
                 .url
                 .contains("&TranscodingMaxAudioChannels=2"),
+            "{}",
+            outcome.url
+        );
+    }
+
+    /// The requested index may come from another release; the source's own
+    /// resolved default is the track its answer advertises.
+    #[test]
+    fn transcoding_url_carries_the_resolved_audio_track() {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let mut source = make_video_source(VideoContainer::Mkv);
+        source.default_audio_stream_index = Some(1);
+        let mut q = force_transcode_query();
+        q.device_profile = Some(api::DeviceProfile::default());
+        q.audio_stream_index = Some(2);
+        let TranscodeDecision::Transcode(outcome) = build_transcode_decision(
+            &source,
+            &api::TranscodeReasons::default(),
+            None,
+            &q,
+            &session,
+            &base_cfg(EncodingOptions::default()),
+            true,
+        ) else {
+            panic!("expected a transcode");
+        };
+        assert!(
+            outcome
+                .url
+                .contains("&AudioStreamIndex=1"),
             "{}",
             outcome.url
         );

@@ -144,6 +144,30 @@ struct AdvertisedTrack {
     language: Option<String>,
 }
 
+impl AdvertisedTrack {
+    fn list(streams: &[api::MediaStream]) -> Vec<Self> {
+        streams
+            .iter()
+            .map(|s| Self {
+                index: s.index,
+                kind: s
+                    .type_
+                    .clone(),
+                language: s
+                    .language
+                    .clone(),
+            })
+            .collect()
+    }
+}
+
+/// The release a user was last listed first under an item's own id.
+struct ListedRelease {
+    source: Uuid,
+    default_audio: Option<i64>,
+    tracks: Vec<AdvertisedTrack>,
+}
+
 /// How long a playback session may go without a report and still count as the
 /// one a PlaybackInfo continues.
 const RUNNING_RELEASE_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
@@ -1495,26 +1519,83 @@ impl StreamService {
         play_session_id: &str,
         streams: &[api::MediaStream],
     ) {
-        let tracks: Vec<AdvertisedTrack> = streams
-            .iter()
-            .filter_map(|s| {
-                Some(AdvertisedTrack {
-                    index: s.index,
-                    kind: s
-                        .type_
-                        .clone(),
-                    language: s
-                        .language
-                        .clone(),
-                })
-            })
-            .collect();
         ctx.store
             .save(
                 crate::store_keys::play_session_tracks(play_session_id),
-                tracks,
+                AdvertisedTrack::list(streams),
                 std::time::Duration::from_secs(24 * 3600),
             );
+    }
+
+    /// Remember `source`, the release `user_id` was just listed first under
+    /// `item_id`'s own id with `streams`. A client that asks by the item id
+    /// took its track indexes from that listing. `default_audio` is the track
+    /// the listing picked on its own; `None` when the client asked for its
+    /// tracks.
+    pub fn save_listed_release(
+        ctx: &AppContext,
+        user_id: UserId,
+        item_id: Uuid,
+        source: Uuid,
+        streams: &[api::MediaStream],
+        default_audio: Option<i64>,
+    ) {
+        ctx.store
+            .save(
+                crate::store_keys::listed_release(user_id, item_id),
+                ListedRelease {
+                    source,
+                    default_audio,
+                    tracks: AdvertisedTrack::list(streams),
+                },
+                std::time::Duration::from_secs(24 * 3600),
+            );
+    }
+
+    /// Where the client picked `audio_index` when it asked by `item_id`'s own
+    /// id (`requested` is the source it named): the release it is playing,
+    /// else the one last listed first under that id. The track's language
+    /// comes along unless the index is the default that listing showed, which
+    /// is no pick of the client's own.
+    pub fn requested_on(
+        ctx: &AppContext,
+        user_id: UserId,
+        item_id: Uuid,
+        requested: Option<Uuid>,
+        running: Option<Uuid>,
+        audio_index: Option<i64>,
+    ) -> Option<remux_sdks::remux::RequestedOn> {
+        if requested.is_some_and(|source| source != item_id) {
+            return None;
+        }
+        let listed = ctx
+            .store
+            .get::<ListedRelease>(crate::store_keys::listed_release(user_id, item_id));
+        let source = running.or_else(|| {
+            listed
+                .as_ref()
+                .map(|listed| listed.source)
+        })?;
+        let audio_language = listed
+            .filter(|listed| {
+                listed.source == source && listed.default_audio != audio_index
+            })
+            .and_then(|listed| {
+                listed
+                    .tracks
+                    .iter()
+                    .find(|t| {
+                        Some(t.index) == audio_index
+                            && t.kind == api::MediaStreamType::Audio
+                    })?
+                    .language
+                    .as_deref()
+                    .and_then(remux_sdks::remux::lang_to_two_letter)
+            });
+        Some(remux_sdks::remux::RequestedOn {
+            source,
+            audio_language,
+        })
     }
 
     /// Two-letter language of track `index` in what `play_session_id` was
@@ -2887,6 +2968,58 @@ mod tests {
         assert_eq!(
             StreamService::selected_stream_for(ctx, "psid-group-request", group_a),
             Some(alive.id)
+        );
+    }
+
+    /// A request by the item id took its audio index from the item page's
+    /// listing, also when it lands on a playback the device left running
+    /// from it. The listing's own default carries no language: the client
+    /// sends it back without having picked anything.
+    #[tokio::test]
+    async fn requested_on_names_where_the_index_was_picked() {
+        use crate::integration_test::authenticated_server;
+        use remux_sdks::remux::RequestedOn;
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let (user, item, listed) =
+            (UserId(Uuid::new_v4()), Uuid::new_v4(), Uuid::new_v4());
+        let audio = |index: i64, language: &str| api::MediaStream {
+            type_: MediaStreamType::Audio,
+            index,
+            language: Some(language.to_string()),
+            ..Default::default()
+        };
+        StreamService::save_listed_release(
+            ctx,
+            user,
+            item,
+            listed,
+            &[audio(1, "eng"), audio(2, "fre")],
+            Some(1),
+        );
+        let requested_on = |running: Option<Uuid>, index: i64| {
+            StreamService::requested_on(
+                ctx,
+                user,
+                item,
+                Some(item),
+                running,
+                Some(index),
+            )
+        };
+        let french = Some(RequestedOn {
+            source: listed,
+            audio_language: Some("fr".to_string()),
+        });
+
+        assert_eq!(requested_on(None, 2), french);
+        assert_eq!(requested_on(Some(listed), 2), french);
+        assert_eq!(
+            requested_on(None, 1),
+            Some(RequestedOn {
+                source: listed,
+                audio_language: None,
+            })
         );
     }
 }

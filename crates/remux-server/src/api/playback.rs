@@ -227,17 +227,19 @@ async fn items_playbackinfo_inner(
     )
     .await;
     q.media_source_id = media_source_id;
-    if let Some(running) = StreamService::running_release(
+    let running = StreamService::running_release(
         &state.ctx,
         &session
             .device
             .id,
         id,
         q.media_source_id,
-    ) {
+    );
+    if let Some(running) = running {
         debug!(%running, "PlaybackInfo stays on the release being played");
         q.media_source_id = Some(running);
     }
+    let requested_source_id = media_source_id;
     let media_source_id = q.media_source_id;
 
     trace!(?id, ?q, "items_playbackinfo");
@@ -506,7 +508,7 @@ async fn items_playbackinfo_inner(
     let server_subtitle_lang = probe_cfg
         .preferred_metadata_language
         .as_deref();
-    let (saved_audio, saved_subtitle, saved_languages) = load_saved_selections(
+    let (saved_audio, saved_subtitle, mut saved_languages) = load_saved_selections(
         &state
             .ctx
             .db,
@@ -516,6 +518,20 @@ async fn items_playbackinfo_inner(
         &id,
     )
     .await;
+    // The release the client took its audio index from, which this answer
+    // may not serve.
+    saved_languages.requested_on = StreamService::requested_on(
+        &state.ctx,
+        UserId(
+            session
+                .user
+                .id,
+        ),
+        id,
+        requested_source_id,
+        running,
+        q.audio_stream_index,
+    );
     // The top-level item's language is only known after the subtitle fetch
     // below; the resolved media's own is the same item whenever ranking has
     // more than one candidate to order (no specific stream requested).
@@ -1097,6 +1113,20 @@ async fn items_playbackinfo_inner(
         .first()
         .map(|source| source.id);
     if !specific_stream_requested && !media_sources.is_empty() {
+        // The tracks were the client's to ask for: none is a default it
+        // merely sends back.
+        StreamService::save_listed_release(
+            &state.ctx,
+            UserId(
+                session
+                    .user
+                    .id,
+            ),
+            id,
+            media_sources[0].id,
+            &media_sources[0].media_streams,
+            None,
+        );
         media_sources[0].id = id;
         media_sources[0].e_tag = id;
     }
@@ -5859,6 +5889,139 @@ mod tests {
             default_audio(&info, compatible),
             Some(1),
             "the release it was saved on still recalls it"
+        );
+    }
+
+    /// Lists the item page with only a release carrying `listed` audio
+    /// tracks, replaces that release with one carrying `served`, and plays the
+    /// item by its id with `requested`. Returns the answer's default audio
+    /// track.
+    async fn replay_on_another_release(
+        listed: [(i64, &str); 2],
+        served: [(i64, &str); 2],
+        remembered: Option<&str>,
+        requested: i64,
+    ) -> Option<i64> {
+        use crate::{
+            api::{MediaSourceInfo, MediaStream, MediaStreamType},
+            db,
+        };
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let ctx = &guard.0;
+        let now = chrono::Utc::now().naive_utc();
+
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        sqlx::query("UPDATE media SET original_language = 'en' WHERE id = ?")
+            .bind(episode.grandparent_id)
+            .execute(&ctx.db)
+            .await
+            .expect("set series original_language");
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now - chrono::Duration::seconds(30))
+            .bind(episode.id)
+            .execute(&ctx.db)
+            .await
+            .expect("set streams_refreshed_at");
+        let user = db::User::get_by_id(&ctx.db, &device_user(ctx, &token).await)
+            .await
+            .unwrap()
+            .unwrap();
+        db::UserMediaState::remember_languages(
+            &ctx.db, &user, &episode, remembered, None,
+        )
+        .await
+        .expect("remember the audio language");
+
+        let save_release = |title: &'static str, tracks: [(i64, &str); 2]| {
+            let media_streams = tracks
+                .iter()
+                .map(|&(index, language)| MediaStream {
+                    codec: Some("aac".to_string()),
+                    type_: MediaStreamType::Audio,
+                    index,
+                    language: Some(language.to_string()),
+                    ..Default::default()
+                })
+                .collect();
+            let mut source = db::Media {
+                title: title.to_string(),
+                kind: db::MediaKind::Stream,
+                parent_id: Some(episode.id),
+                stream_info: Some(crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::Local(
+                        format!("test-fixture-{title}.mp4").into(),
+                    ),
+                    ..Default::default()
+                }),
+                probe_data: Some(MediaSourceInfo {
+                    container: Some(VideoContainer::Mp4),
+                    media_streams,
+                    ..Default::default()
+                }),
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            async move {
+                source
+                    .save(&ctx.db)
+                    .await
+                    .expect("save source");
+                source.id
+            }
+        };
+
+        let first = save_release("listed", listed).await;
+        server
+            .get(&format!("/items/{}", episode.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .add_query_params(&[("Fields", "MediaSources")])
+            .await
+            .assert_status_ok();
+        db::Media::delete(&ctx.db, &first)
+            .await
+            .expect("delete listed release");
+        save_release("served", served).await;
+        let info: serde_json::Value = server
+            .post(&format!("/items/{}/playbackinfo", episode.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .json(&json!({ "AudioStreamIndex": requested }))
+            .await
+            .json();
+        info["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64()
+    }
+
+    /// A track picked on the item page is found by its language on a release
+    /// served in place of the listed one.
+    #[tokio::test]
+    async fn picked_audio_track_follows_its_language_to_another_release() {
+        assert_eq!(
+            replay_on_another_release(
+                [(1, "eng"), (2, "fre")],
+                [(1, "fre"), (2, "eng")],
+                None,
+                2
+            )
+            .await,
+            Some(1),
+            "index 2 is English there: French is index 1"
+        );
+    }
+
+    /// The item page's own default sent back is no pick: the release served
+    /// in place of the listed one gets the remembered language.
+    #[tokio::test]
+    async fn listed_default_audio_track_is_no_pick_on_another_release() {
+        assert_eq!(
+            replay_on_another_release(
+                [(1, "eng"), (2, "jpn")],
+                [(1, "eng"), (2, "fre")],
+                Some("fr"),
+                1
+            )
+            .await,
+            Some(2)
         );
     }
 

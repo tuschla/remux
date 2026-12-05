@@ -3341,6 +3341,34 @@ async fn item_for_user(
     if let Some(version) = version {
         base_item.id = version;
     }
+    if needs_streams
+        && let (Some(release), Some(listed)) = (
+            media
+                .sources
+                .as_ref()
+                .and_then(|s| s.first()),
+            base_item
+                .media_sources
+                .as_ref()
+                .and_then(|s| s.first()),
+        )
+        && listed.id == media.id
+    {
+        StreamService::save_listed_release(
+            &state.ctx,
+            UserId(
+                session
+                    .user
+                    .id,
+            ),
+            media.id,
+            release
+                .group_id
+                .unwrap_or(release.id),
+            &listed.media_streams,
+            listed.default_audio_stream_index,
+        );
+    }
 
     // For tracks, wrap the Source row(s) as HLS-transcoded MediaSources.
     // CDN URLs are IP-locked to the server; the client must go through the HLS pipeline.

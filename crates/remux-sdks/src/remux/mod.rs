@@ -2958,6 +2958,18 @@ pub struct RememberedLanguages {
     /// title can carry a different language at the same position. `None`
     /// puts no limit on the indexes.
     pub indexes_source: Option<Uuid>,
+    /// Where the client picked its requested audio track index, when the
+    /// answer may serve another release. `None` applies the index anywhere.
+    pub requested_on: Option<RequestedOn>,
+}
+
+/// The release a requested audio index was picked on. Other releases play the
+/// picked track's two-letter language instead of the index; without one (the
+/// client sent the default it was listed) they resolve as if nothing was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedOn {
+    pub source: Uuid,
+    pub audio_language: Option<String>,
 }
 
 /// Normalize a language tag (two-letter code, three-letter ISO 639-3 code, or
@@ -3139,7 +3151,9 @@ impl MediaSourceInfo {
     /// only means something in the file it was saved for) and is looked for in
     /// this source's own tracks; one this source lacks is skipped. Remembered
     /// indexes saved on another source (see
-    /// [`RememberedLanguages::indexes_source`]) are ignored.
+    /// [`RememberedLanguages::indexes_source`]) are ignored. So is a requested
+    /// audio index picked on another source ([`RememberedLanguages::requested_on`]):
+    /// this source plays the picked track's language instead.
     pub fn resolve_default_streams_remembering(
         &mut self,
         user: &UserConfiguration,
@@ -3158,6 +3172,11 @@ impl MediaSourceInfo {
             .is_none_or(|source| source == self.id);
         let remembered_audio = remembered_audio.filter(|_| indexes_apply);
         let remembered_subtitle = remembered_subtitle.filter(|_| indexes_apply);
+        let requested_elsewhere = languages
+            .requested_on
+            .as_ref()
+            .filter(|on| on.source != self.id);
+        let requested_audio = requested_audio.filter(|_| requested_elsewhere.is_none());
 
         // -1 is Jellyfin's sentinel for "not set"; treat it the same as None.
         let client_wants_audio = requested_audio
@@ -3192,9 +3211,19 @@ impl MediaSourceInfo {
                 }
             }
         }
+        if let Some(stream) = requested_elsewhere
+            .and_then(|on| {
+                on.audio_language
+                    .as_deref()
+            })
+            .and_then(|lang| self.audio_stream_for_language(lang))
+        {
+            self.default_audio_stream_index = Some(stream.index);
+            audio_decided = true;
+        }
 
         // --- remembered languages ---
-        if !client_wants_audio && user.remember_audio_selections {
+        if !client_wants_audio && !audio_decided && user.remember_audio_selections {
             if let Some(stream) = languages
                 .audio
                 .as_deref()

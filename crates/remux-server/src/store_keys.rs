@@ -26,6 +26,11 @@ pub fn play_session_tracks(play_session_id: &str) -> String {
     format!("ptracks:{play_session_id}")
 }
 
+/// The release a user was last listed first under an item's own id.
+pub fn listed_release(user_id: UserId, item_id: Uuid) -> String {
+    format!("listed:{user_id}:{item_id}")
+}
+
 /// The item a user last saw a stream group under.
 pub fn group_item(user_id: UserId, group_id: StreamGroupId) -> String {
     format!("gitem:{user_id}:{group_id}")

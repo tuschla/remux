@@ -1318,7 +1318,7 @@ impl UserMediaState {
             subtitle: subtitle
                 .as_deref()
                 .and_then(remux_sdks::remux::RememberedSubtitle::parse),
-            indexes_source: None,
+            ..Default::default()
         }
     }
 
