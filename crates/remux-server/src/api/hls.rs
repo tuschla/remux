@@ -691,6 +691,14 @@ async fn create_hls_session(
             session.source_audio_index = source_audio.map(|s| s.index as i32);
             session.segment_container = Some(segment_container);
             session.input_is_hls = resolved_media.probes_as_hls();
+            session.source_container = resolved_media
+                .probe_data
+                .as_ref()
+                .and_then(|probe| {
+                    probe
+                        .container
+                        .clone()
+                });
             session.source_video_bit_depth = source_video_bit_depth;
         }
         if !state
@@ -757,6 +765,11 @@ async fn create_hls_session(
                 .read()
                 .await
                 .source_audio_codec
+                .clone(),
+            source_container: session
+                .read()
+                .await
+                .source_container
                 .clone(),
             hevc_copy_tag: session
                 .read()
@@ -1936,6 +1949,11 @@ async fn hls_segment_inner(
                         .read()
                         .await
                         .source_audio_codec
+                        .clone(),
+                    source_container: session
+                        .read()
+                        .await
+                        .source_container
                         .clone(),
                     hevc_copy_tag: session
                         .read()

@@ -17,7 +17,9 @@ use crate::{
     device_profile::{AudioCodec, VideoCodec},
     playback::hw_accel::{Accelerator, HdrTreatment, NoAccel, TonemapOptions},
 };
-use remux_sdks::remux::{EncodingPreset, HardwareAccelerationType, VideoRangeType};
+use remux_sdks::remux::{
+    EncodingPreset, HardwareAccelerationType, VideoContainer, VideoRangeType,
+};
 
 use super::{
     codec::{CodecTarget, EncodeQuality, VideoEncoder, video_encode_args},
@@ -624,6 +626,8 @@ pub struct TranscodeParams {
     /// Codec of the source audio stream (e.g. "aac", "ac3"), used to apply
     /// codec-specific bitstream filters such as `aac_adtstoasc` when copying.
     pub source_audio_codec: Option<String>,
+    /// Container the probe found the source in; see `needs_adts_reframe`.
+    pub source_container: Option<VideoContainer>,
     /// HEVC sample-entry tag (`hvc1`/`hev1`) resolved from the client's
     /// DeviceProfile; see `DeviceProfileExt::hevc_copy_tag`.
     pub hevc_copy_tag: Option<String>,
@@ -684,6 +688,7 @@ impl Default for TranscodeParams {
             encoding_preset: None,
             source_video_codec: None,
             source_audio_codec: None,
+            source_container: None,
             hevc_copy_tag: None,
             segment_container: None,
             source_frame_rate: None,
@@ -969,6 +974,32 @@ fn add_hls_extension_compat_args(
             "0".into(),
         ]);
     }
+}
+
+/// Whether copied audio needs `aac_adtstoasc`: only AAC from a container that
+/// frames it as ADTS (MPEG-TS, raw AAC, HLS), as in Jellyfin's
+/// `GetAudioBitStreamArguments`. Other containers store AAC without ADTS
+/// headers, so there the filter does nothing for AAC and stops ffmpeg on any
+/// other codec, such as the one in a different file a resolver serves after
+/// the probe.
+fn needs_adts_reframe(
+    source_audio_codec: Option<&str>,
+    source_container: Option<&VideoContainer>,
+) -> bool {
+    let adts_framed = source_container.is_some_and(|container| match container {
+        VideoContainer::Ts => true,
+        VideoContainer::Other(name) => {
+            container.is_hls_input() || name.eq_ignore_ascii_case("aac")
+        }
+        _ => false,
+    });
+    adts_framed
+        && source_audio_codec
+            .and_then(|s| {
+                s.parse::<AudioCodec>()
+                    .ok()
+            })
+            .is_some_and(|codec| codec.needs_adts_reframe())
 }
 
 /// Build the ffmpeg CLI args for an HLS transcode.
@@ -1335,19 +1366,14 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     // Audio codec
     args.extend(["-c:a".into(), ffmpeg_audio_codec.into()]);
     if ffmpeg_audio_codec == "copy" {
-        // AAC streams from IPTV sources often use ADTS framing, which is not
-        // valid inside MP4/fMP4 containers. Apply the reframing filter when copying.
-        if params
-            .source_audio_codec
-            .as_deref()
-            .and_then(|s| {
-                s.parse::<AudioCodec>()
-                    .ok()
-            })
-            .as_ref()
-            .map(AudioCodec::needs_adts_reframe)
-            .unwrap_or(false)
-        {
+        if needs_adts_reframe(
+            params
+                .source_audio_codec
+                .as_deref(),
+            params
+                .source_container
+                .as_ref(),
+        ) {
             args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
         }
     } else {
@@ -1792,6 +1818,8 @@ pub struct ProgressiveTranscodeParams {
     pub encoding_preset: Option<EncodingPreset>,
     pub source_video_codec: Option<String>,
     pub source_audio_codec: Option<String>,
+    /// See `TranscodeParams::source_container`.
+    pub source_container: Option<VideoContainer>,
     /// See `TranscodeParams::hevc_copy_tag`.
     pub hevc_copy_tag: Option<String>,
     pub accelerator: Box<dyn Accelerator>,
@@ -2144,17 +2172,14 @@ pub(crate) fn build_progressive_args(
     // Audio
     args.extend(["-c:a".into(), ffmpeg_audio_codec.into()]);
     if ffmpeg_audio_codec == "copy" {
-        if params
-            .source_audio_codec
-            .as_deref()
-            .and_then(|s| {
-                s.parse::<AudioCodec>()
-                    .ok()
-            })
-            .as_ref()
-            .map(AudioCodec::needs_adts_reframe)
-            .unwrap_or(false)
-        {
+        if needs_adts_reframe(
+            params
+                .source_audio_codec
+                .as_deref(),
+            params
+                .source_container
+                .as_ref(),
+        ) {
             args.extend(["-bsf:a".into(), "aac_adtstoasc".into()]);
         }
     } else {
@@ -2916,6 +2941,7 @@ mod tests {
             encoding_preset: None,
             source_video_codec: None,
             source_audio_codec: None,
+            source_container: None,
             hevc_copy_tag: None,
             accelerator: Box::new(NoAccel),
             source_video_range_type: None,
@@ -3195,18 +3221,47 @@ mod tests {
     }
 
     #[test]
-    fn hls_aac_copy_adds_adtstoasc() {
+    fn hls_aac_copy_from_ts_adds_adtstoasc() {
         let dir = PathBuf::from("/tmp/test_aac_copy");
         let args = build_hls_args(&TranscodeParams {
             audio_codec: "copy".into(),
             source_audio_codec: Some("aac".into()),
+            source_container: Some(VideoContainer::Ts),
             ..default_hls(dir)
         });
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "-bsf:a" && w[1] == "aac_adtstoasc"),
-            "aac_adtstoasc bsf must be present when copying AAC audio"
+            "aac_adtstoasc bsf must be present when copying ADTS AAC audio"
         );
+    }
+
+    /// A resolver can serve a different file under the probed URL, and the
+    /// filter then stops ffmpeg on that file's codec. AAC copied from mkv or
+    /// mp4 never needs it.
+    #[test]
+    fn aac_copy_from_mkv_skips_adtstoasc() {
+        let hls = build_hls_args(&TranscodeParams {
+            audio_codec: "copy".into(),
+            source_audio_codec: Some("aac".into()),
+            source_container: Some(VideoContainer::Mkv),
+            ..default_hls(PathBuf::from("/tmp/test_aac_copy_mkv"))
+        });
+        let progressive = build_progressive_args(&ProgressiveTranscodeParams {
+            audio_codec: "copy".into(),
+            source_audio_codec: Some("aac".into()),
+            source_container: Some(VideoContainer::Mkv),
+            ..default_progressive()
+        });
+        for args in [hls, progressive] {
+            assert_eq!(arg_after(&args, "-c:a"), Some("copy"));
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "-bsf:a"),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
@@ -3337,6 +3392,7 @@ mod tests {
             source_audio_index: None,
             segment_container: None,
             input_is_hls: false,
+            source_container: None,
             subtitle_stream_index: None,
             burn_subtitle: false,
             segment_length: 6,
@@ -3569,6 +3625,7 @@ mod tests {
             source_audio_index: None,
             segment_container: None,
             input_is_hls: false,
+            source_container: None,
             subtitle_stream_index: None,
             burn_subtitle: false,
             segment_length: 6,

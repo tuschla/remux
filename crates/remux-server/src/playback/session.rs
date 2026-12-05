@@ -215,6 +215,8 @@ pub struct TranscodeSession {
     pub segment_container: Option<SegmentContainer>,
     /// See `TranscodeParams::input_is_hls`.
     pub input_is_hls: bool,
+    /// See `TranscodeParams::source_container`.
+    pub source_container: Option<VideoContainer>,
     pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
     pub segment_length: u32,
@@ -313,6 +315,7 @@ impl TranscodeSession {
             source_audio_index: None,
             segment_container: None,
             input_is_hls: false,
+            source_container: None,
             subtitle_stream_index,
             burn_subtitle,
             segment_length,

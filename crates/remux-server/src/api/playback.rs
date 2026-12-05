@@ -1897,6 +1897,14 @@ async fn videos_stream_inner(
         encoding_preset: encoding_opts.encoding_preset,
         source_video_codec,
         source_audio_codec,
+        source_container: media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| {
+                probe
+                    .container
+                    .clone()
+            }),
         hevc_copy_tag: q
             .video_codec_tag
             .clone(),
