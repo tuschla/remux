@@ -1422,9 +1422,16 @@ impl StreamService {
         let audio = changed(before.audio_stream_index, report.audio_stream_index)
             .filter(|_| cfg.remember_audio_selections)
             .filter(|index| *index >= 0);
-        let subtitle =
-            changed(before.subtitle_stream_index, report.subtitle_stream_index)
-                .filter(|_| cfg.remember_subtitle_selections);
+        // jellyfin-web leaves the subtitle index out while none is on.
+        let subtitle = changed(
+            Some(
+                before
+                    .subtitle_stream_index
+                    .unwrap_or(-1),
+            ),
+            report.subtitle_stream_index,
+        )
+        .filter(|_| cfg.remember_subtitle_selections);
         if audio.is_none() && subtitle.is_none() {
             return;
         }

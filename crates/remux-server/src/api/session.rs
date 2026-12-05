@@ -2695,4 +2695,41 @@ mod e2e_tests {
                 .await
         );
     }
+
+    /// A playback started with no subtitle on, then one turned on, as
+    /// jellyfin-web reports it: the start names no subtitle index.
+    #[tokio::test]
+    async fn a_subtitle_turned_on_from_none_is_remembered() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let item =
+            crate::integration_test::insert_test_source_with_external_subtitle(ctx)
+                .await
+                .id;
+        let start = json!({
+            "ItemId": item,
+            "MediaSourceId": item.simple().to_string(),
+            "PlaySessionId": "subs",
+        });
+        report(&server, &auth, "/sessions/playing", start).await;
+        let progress = json!({
+            "ItemId": item,
+            "MediaSourceId": item.simple().to_string(),
+            "PlaySessionId": "subs",
+            "SubtitleStreamIndex": 2,
+        });
+        report(&server, &auth, "/sessions/playing/progress", progress).await;
+
+        assert_eq!(
+            crate::db::UserMediaState::remembered_languages(
+                &ctx.db,
+                &test_user_id(ctx).await,
+                &item,
+            )
+            .await
+            .subtitle,
+            Some(remux_sdks::remux::RememberedSubtitle::Language("en".into()))
+        );
+    }
 }
